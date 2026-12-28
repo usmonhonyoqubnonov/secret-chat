@@ -15,24 +15,88 @@ function setChat(on) {
   $('safety').hidden = !on;
 }
 
-function addMessage(text, mine) {
+let myName, peerName, STORE; // har bir suhbatning tarixi alohida
+
+function loadHistory() {
+  try {
+    const list = JSON.parse(localStorage.getItem(STORE));
+    return Array.isArray(list) ? list : [];
+  } catch { return []; }
+}
+
+function showMessage(text, mine) {
   const li = document.createElement('li');
-  li.textContent = text; // matn kod sifatida ishlamaydi
+  li.textContent = mine ? text : peerName + ': ' + text; // matn kod sifatida ishlamaydi
   if (mine) li.className = 'mine';
   $('messages').append(li);
   li.scrollIntoView();
 }
 
+function addMessage(text, mine) {
+  showMessage(text, mine);
+  try {
+    localStorage.setItem(STORE, JSON.stringify([...loadHistory(), { text, mine }].slice(-500)));
+  } catch { setStatus('Xabar saqlanmadi: brauzer xotirasi yopiq yoki to‘lgan.'); }
+}
+
+const clearBtn = document.createElement('button');
+clearBtn.type = 'button';
+clearBtn.textContent = 'Tarixni o‘chirish';
+clearBtn.onclick = () => {
+  if (!STORE) return;
+  if (clearBtn.textContent !== 'Rostdan o‘chirilsinmi?') {
+    clearBtn.textContent = 'Rostdan o‘chirilsinmi?';
+    return;
+  }
+  localStorage.removeItem(STORE);
+  $('messages').replaceChildren();
+  clearBtn.textContent = 'Tarixni o‘chirish';
+};
+document.querySelector('header').append(clearBtn);
+
+function resetChat() {
+  aesKey = null;
+  setChat(false);
+  $('messages').replaceChildren();
+}
+
+function openChat(name) {
+  peerName = name;
+  STORE = 'tarix:' + myName + ':' + name;
+  resetChat();
+  loadHistory().forEach((h) => showMessage(h.text, h.mine));
+  setStatus(name + ' kutilmoqda. U ham sizni tanlashi kerak.');
+  ws.send(JSON.stringify({ type: 'open', to: name }));
+}
+
+function showUsers(list) {
+  $('users').replaceChildren(...list.map((u) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = u.name + (u.waiting ? ' (sizni kutyapti)' : u.online ? ' (onlayn)' : ' (oflayn)');
+    b.setAttribute('aria-pressed', u.name === peerName);
+    b.onclick = () => { openChat(u.name); showUsers(list); };
+    return b;
+  }));
+}
+
 async function handle(m) {
+  if (['ready', 'key', 'msg', 'left'].includes(m.type) && (m.from || m.peer) !== peerName) return;
   if (m.type === 'error') {
     setStatus(m.text);
+  } else if (m.type === 'ok') {
+    $('joinForm').hidden = true;
+    peerName = STORE = null;
+    resetChat();
+    setStatus(myName + ', suhbatdoshni tanlang.');
+  } else if (m.type === 'users') {
+    showUsers(m.list);
   } else if (m.type === 'ready') {
     // Har suhbat uchun yangi kalit juftligi; maxfiy kalit brauzerdan chiqmaydi
     keys = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveKey']);
     myPub = toB64(await crypto.subtle.exportKey('raw', keys.publicKey));
     sent = 0; received = 0;
-    $('messages').replaceChildren();
-    ws.send(JSON.stringify({ type: 'key', key: myPub }));
+    ws.send(JSON.stringify({ type: 'key', to: peerName, key: myPub }));
   } else if (m.type === 'key') {
     peerPub = m.key;
     const pub = await crypto.subtle.importKey('raw', fromB64(peerPub), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
@@ -42,7 +106,7 @@ async function handle(m) {
     const hex = [...new Uint8Array(hash)].slice(0, 16).map((b) => b.toString(16).padStart(2, '0')).join('');
     $('safetyCode').textContent = hex.match(/.{4}/g).join(' ');
     setChat(true);
-    setStatus('Ulandi. Avval xavfsizlik kodini solishtiring.');
+    setStatus(peerName + ' bilan ulandi. Avval xavfsizlik kodini solishtiring.');
   } else if (m.type === 'msg') {
     if (!(m.n > received)) return; // takror yuborilgan xabar rad etiladi
     const plain = await crypto.subtle.decrypt(
@@ -53,7 +117,7 @@ async function handle(m) {
   } else if (m.type === 'left') {
     aesKey = null;
     setChat(false);
-    setStatus('Suhbatdosh chiqib ketdi. Kutilmoqda...');
+    setStatus(peerName + ' chiqib ketdi. Kutilmoqda...');
   }
 }
 
@@ -61,11 +125,13 @@ $('joinForm').addEventListener('submit', (e) => {
   e.preventDefault();
   if (!window.crypto || !crypto.subtle) return setStatus('Shifrlash ishlamaydi. HTTPS yoki localhost manzilidan oching.');
   if (ws) ws.close();
+  const mode = e.submitter?.value || 'login';
+  const name = $('name').value.trim().toLowerCase();
   const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
   ws = socket;
   socket.onopen = () => {
-    socket.send(JSON.stringify({ type: 'join', code: $('code').value.trim() }));
-    setStatus('Suhbatdosh kutilmoqda...');
+    myName = name;
+    socket.send(JSON.stringify({ type: 'join', mode, name, password: $('password').value, code: $('code').value.trim() }));
   };
   socket.onmessage = (ev) => {
     inbox = inbox.then(() => handle(JSON.parse(ev.data)))
@@ -74,7 +140,9 @@ $('joinForm').addEventListener('submit', (e) => {
   socket.onclose = () => {
     if (socket !== ws) return;
     setChat(false);
-    setStatus('Server bilan aloqa uzildi. Qayta "Ulanish"ni bosing.');
+    $('joinForm').hidden = false;
+    $('users').replaceChildren();
+    setStatus('Server bilan aloqa uzildi. Qayta "Kirish"ni bosing.');
   };
 });
 
@@ -88,7 +156,7 @@ $('sendForm').addEventListener('submit', (e) => {
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const data = await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv, additionalData: enc.encode(myPub + n) }, aesKey, enc.encode(text));
-    ws.send(JSON.stringify({ type: 'msg', n, iv: toB64(iv), data: toB64(data) }));
+    ws.send(JSON.stringify({ type: 'msg', to: peerName, n, iv: toB64(iv), data: toB64(data) }));
     addMessage(text, true);
   }).catch(() => setStatus('Xabar yuborilmadi. Qayta urinib ko‘ring.'));
 });

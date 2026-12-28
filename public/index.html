@@ -9,13 +9,17 @@
 <body>
   <header>
     <h1>Mahfiy messenjer</h1>
-    <p id="status" role="status">Kirish kodini yozing.</p>
+    <p id="status" role="status">Kiring yoki ro‘yxatdan o‘ting.</p>
     <p id="safety" hidden>Xavfsizlik kodi: <b id="safetyCode"></b></p>
   </header>
   <form id="joinForm">
-    <input id="code" placeholder="Kirish kodi" autocomplete="off" required>
-    <button>Ulanish</button>
+    <input id="name" placeholder="Ism (lotin harflari)" autocomplete="username" required>
+    <input id="password" type="password" placeholder="Parol (kamida 8 belgi)" autocomplete="current-password" required>
+    <input id="code" placeholder="Taklif kodi (faqat ro‘yxatdan o‘tishda)" autocomplete="off">
+    <button value="login">Kirish</button>
+    <button value="register">Ro‘yxatdan o‘tish</button>
   </form>
+  <nav id="users" aria-label="Suhbatdoshlar"></nav>
   <ul id="messages" aria-live="polite"></ul>
   <form id="sendForm">
     <input id="text" placeholder="Xabar yozing" maxlength="2000" autocomplete="off" disabled required>
