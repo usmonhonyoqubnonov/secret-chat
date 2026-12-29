@@ -22,3 +22,6 @@ nav { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 0; }
 nav button[aria-pressed="false"] { background: var(--their); color: inherit; border: 1px solid var(--line); }
 li img { display: block; max-width: 100%; max-height: 320px; border-radius: 6px; }
 li a { color: inherit; }
+li time { display: block; font-size: .72rem; opacity: .65; text-align: right; }
+header button { padding: 4px 10px; margin-top: 6px; font-size: .85rem; background: transparent; color: inherit; border: 1px solid var(--line); }
+nav button { border-radius: 999px; padding: 7px 14px; }

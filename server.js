@@ -18,6 +18,7 @@ try {
 }
 try { db.exec('ALTER TABLE users ADD COLUMN pub TEXT'); } catch { /* ustun allaqachon bor */ }
 db.exec('CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT, recipient TEXT, uid TEXT, iv TEXT, data TEXT, spub TEXT)');
+try { db.exec('ALTER TABLE messages ADD COLUMN ts INTEGER'); } catch { /* ustun allaqachon bor */ }
 const findUser = (name) => db.prepare('SELECT * FROM users WHERE name = ?').get(name);
 const addUser = (name, salt, hash) => db.prepare('INSERT OR IGNORE INTO users (name, salt, hash) VALUES (?, ?, ?)').run(name, salt, hash);
 
@@ -89,7 +90,7 @@ function sendUsers() {
     list: all.filter((u) => u.name !== me).map((u) => ({ name: u.name, pub: u.pub, online: online.has(u.name) })),
   }));
 }
-const deliver = (ws, r) => send(ws, { type: 'msg', id: r.id, from: r.sender, uid: r.uid, iv: r.iv, data: r.data, spub: r.spub });
+const deliver = (ws, r) => send(ws, { type: 'msg', id: r.id, from: r.sender, uid: r.uid, iv: r.iv, data: r.data, spub: r.spub, ts: r.ts });
 const isText = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 
 wss.on('connection', (ws) => {
@@ -120,11 +121,12 @@ wss.on('connection', (ws) => {
             || db.prepare('SELECT COALESCE(SUM(LENGTH(data)), 0) AS s FROM messages WHERE recipient = ?').get(m.to).s > 20000000) {
           return send(ws, { type: 'error', text: 'Suhbatdoshning navbati to‘lgan.' });
         }
-        const { lastInsertRowid } = db.prepare('INSERT INTO messages (sender, recipient, uid, iv, data, spub) VALUES (?, ?, ?, ?, ?, ?)')
-          .run(ws.name, m.to, m.uid, m.iv, m.data, me.pub);
-        send(ws, { type: 'sent', uid: m.uid });
+        const ts = Date.now();
+        const { lastInsertRowid } = db.prepare('INSERT INTO messages (sender, recipient, uid, iv, data, spub, ts) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(ws.name, m.to, m.uid, m.iv, m.data, me.pub, ts);
+        send(ws, { type: 'sent', uid: m.uid, ts });
         const other = online.get(m.to);
-        if (other) deliver(other, { id: Number(lastInsertRowid), sender: ws.name, uid: m.uid, iv: m.iv, data: m.data, spub: me.pub });
+        if (other) deliver(other, { id: Number(lastInsertRowid), sender: ws.name, uid: m.uid, iv: m.iv, data: m.data, spub: me.pub, ts });
       } else if (m.type === 'ack') {
         // Qabul qiluvchi ochib bo‘lgach, xabar serverdan o‘chadi
         db.prepare('DELETE FROM messages WHERE id = ? AND recipient = ?').run(Number(m.id), ws.name);

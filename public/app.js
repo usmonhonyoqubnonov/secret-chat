@@ -75,22 +75,31 @@ async function showFile(li, h) {
     } else {
       link.textContent = '📄 ' + h.file;
     }
-    li.append(link);
+    li.insertBefore(link, li.querySelector('time'));
     li.scrollIntoView();
   } catch { li.append('Faylni o‘qib bo‘lmadi.'); }
 }
+
+const unreadKey = (peer) => 'yangi:' + myName + ':' + peer;
+const unread = (peer) => Number(localStorage.getItem(unreadKey(peer))) || 0;
+const timeText = (ts) => new Date(ts).toLocaleString('uz-UZ', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 
 function showMessage(h) {
   const li = document.createElement('li');
   li.textContent = (h.mine ? '' : peerName + ': ') + (h.file ? '' : h.text); // matn kod sifatida ishlamaydi
   if (h.mine) li.className = 'mine';
   $('messages').append(li);
+  if (h.ts) {
+    const time = document.createElement('time');
+    time.textContent = timeText(h.ts);
+    li.append(time);
+  }
   if (h.file) showFile(li, h);
   li.scrollIntoView();
 }
 
 // Matn yoki faylni tarixga yozadi
-async function saveMessage(peer, uid, mine, plain) {
+async function saveMessage(peer, uid, mine, plain, ts) {
   if (loadHistory(peer).some((h) => h.uid === uid)) return; // takror
   let entry = { uid, mine, text: plain };
   if (plain.startsWith(FILE_MARK)) {
@@ -100,8 +109,10 @@ async function saveMessage(peer, uid, mine, plain) {
     await keyStore('readwrite', (s) => s.put(new Blob([fromB64(f.data)], { type }), fileKey(uid)));
     entry = { uid, mine, file: String(f.name).slice(0, 100) };
   }
+  entry.ts = ts;
   localStorage.setItem(storeKey(peer), JSON.stringify([...loadHistory(peer), entry].slice(-500)));
   if (peer === peerName) showMessage(entry);
+  else if (!mine) { localStorage.setItem(unreadKey(peer), unread(peer) + 1); showUsers(); }
 }
 
 // Suhbatdoshning kaliti o‘zgargan bo‘lsa, ogohlantiradi
@@ -119,6 +130,7 @@ function setChat(on) {
 
 async function openChat(name) {
   peerName = name;
+  localStorage.removeItem(unreadKey(name));
   aesKey = null;
   setChat(false);
   $('messages').replaceChildren();
@@ -142,7 +154,7 @@ function showUsers() {
   $('users').replaceChildren(...users.map((u) => {
     const b = document.createElement('button');
     b.type = 'button';
-    b.textContent = u.name + (u.online ? ' (onlayn)' : ' (oflayn)');
+    b.textContent = u.name + (u.online ? ' (onlayn)' : ' (oflayn)') + (unread(u.name) ? ' • ' + unread(u.name) + ' yangi' : '');
     b.setAttribute('aria-pressed', u.name === peerName);
     b.onclick = () => openChat(u.name).catch(() => setStatus('Suhbatni ochib bo‘lmadi.'));
     return b;
@@ -168,14 +180,14 @@ async function handle(m) {
     if (peerName && users.find((u) => u.name === peerName)?.pub !== before) await openChat(peerName);
   } else if (m.type === 'sent') {
     const p = pending.get(m.uid);
-    if (p) { pending.delete(m.uid); await saveMessage(p.peer, m.uid, true, p.plain); }
+    if (p) { pending.delete(m.uid); await saveMessage(p.peer, m.uid, true, p.plain, m.ts); }
   } else if (m.type === 'msg') {
     try {
       const plain = await crypto.subtle.decrypt(
         { name: 'AES-GCM', iv: fromB64(m.iv), additionalData: enc.encode(m.from + '>' + myName + ':' + m.uid) },
         await sharedKey(m.spub), fromB64(m.data));
       const changed = keyChanged(m.from, m.spub);
-      await saveMessage(m.from, m.uid, false, dec.decode(plain));
+      await saveMessage(m.from, m.uid, false, dec.decode(plain), m.ts);
       ws.send(JSON.stringify({ type: 'ack', id: m.id }));
       if (changed) setStatus('DIQQAT: ' + m.from + ' kaliti o‘zgargan. Xavfsizlik kodini solishtiring.');
       else if (m.from !== peerName) setStatus(m.from + 'dan yangi xabar bor.');
