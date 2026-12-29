@@ -88,15 +88,27 @@ function showMessage(h) {
   const li = document.createElement('li');
   li.textContent = (h.mine ? '' : peerName + ': ') + (h.file ? '' : h.text); // matn kod sifatida ishlamaydi
   if (h.mine) li.className = 'mine';
+  li.dataset.uid = h.uid;
   $('messages').append(li);
   if (h.ts) {
     const time = document.createElement('time');
-    time.textContent = timeText(h.ts);
+    time.textContent = timeText(h.ts) + (h.mine ? (h.read ? ' ✓✓' : ' ✓') : '');
     li.append(time);
   }
   if (h.file) showFile(li, h);
   li.scrollIntoView();
 }
+
+// Ochiq suhbatda ko‘rilgan xabarlar uchun "o‘qildi" yuboradi
+function markRead() {
+  if (document.hidden || !peerName || ws?.readyState !== WebSocket.OPEN) return;
+  const list = loadHistory(peerName);
+  const fresh = list.filter((h) => !h.mine && h.read === false);
+  if (!fresh.length) return;
+  fresh.forEach((h) => { h.read = true; ws.send(JSON.stringify({ type: 'read', to: peerName, uid: h.uid })); });
+  localStorage.setItem(storeKey(peerName), JSON.stringify(list));
+}
+document.addEventListener('visibilitychange', markRead);
 
 // Matn yoki faylni tarixga yozadi
 async function saveMessage(peer, uid, mine, plain, ts) {
@@ -110,8 +122,9 @@ async function saveMessage(peer, uid, mine, plain, ts) {
     entry = { uid, mine, file: String(f.name).slice(0, 100) };
   }
   entry.ts = ts;
+  entry.read = false;
   localStorage.setItem(storeKey(peer), JSON.stringify([...loadHistory(peer), entry].slice(-500)));
-  if (peer === peerName) showMessage(entry);
+  if (peer === peerName) { showMessage(entry); if (!mine) markRead(); }
   else if (!mine) { localStorage.setItem(unreadKey(peer), unread(peer) + 1); showUsers(); }
 }
 
@@ -135,6 +148,7 @@ async function openChat(name) {
   setChat(false);
   $('messages').replaceChildren();
   loadHistory(name).forEach(showMessage);
+  markRead();
   showUsers();
   const user = users.find((u) => u.name === name);
   if (!user?.pub) return setStatus(name + ' hali yangi versiyaga kirmagan. Bir marta kirishi kerak.');
@@ -181,6 +195,16 @@ async function handle(m) {
   } else if (m.type === 'sent') {
     const p = pending.get(m.uid);
     if (p) { pending.delete(m.uid); await saveMessage(p.peer, m.uid, true, p.plain, m.ts); }
+  } else if (m.type === 'read') {
+    const list = loadHistory(m.from);
+    const h = list.find((x) => x.mine && x.uid === m.uid);
+    if (h) {
+      h.read = true;
+      localStorage.setItem(storeKey(m.from), JSON.stringify(list));
+      const time = m.from === peerName && document.querySelector(`li[data-uid="${CSS.escape(m.uid)}"] time`);
+      if (time) time.textContent = timeText(h.ts) + ' ✓✓';
+    }
+    ws.send(JSON.stringify({ type: 'readack', from: m.from, uid: m.uid }));
   } else if (m.type === 'msg') {
     try {
       const plain = await crypto.subtle.decrypt(

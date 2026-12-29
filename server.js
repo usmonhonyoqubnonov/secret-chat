@@ -4,13 +4,15 @@ const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
+// Hostingda baza o‘chmaydigan diskda turadi
+const DATA_DIR = process.env.DATA_DIR || __dirname;
 // Taklif kodi faqat ro‘yxatdan o‘tishda so‘raladi
-const CODE = crypto.randomBytes(4).toString('hex');
+const CODE = process.env.INVITE_CODE || crypto.randomBytes(4).toString('hex');
 let db;
 try {
   const { DatabaseSync } = require('node:sqlite');
-  db = new DatabaseSync(path.join(__dirname, 'messenjer.db'));
+  db = new DatabaseSync(path.join(DATA_DIR, 'messenjer.db'));
   db.exec('CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, salt TEXT NOT NULL, hash TEXT NOT NULL)');
 } catch (e) {
   console.log('Baza ochilmadi. Node.js 24 kerak (tekshirish: node -v).', e.message);
@@ -19,6 +21,7 @@ try {
 try { db.exec('ALTER TABLE users ADD COLUMN pub TEXT'); } catch { /* ustun allaqachon bor */ }
 db.exec('CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT, recipient TEXT, uid TEXT, iv TEXT, data TEXT, spub TEXT)');
 try { db.exec('ALTER TABLE messages ADD COLUMN ts INTEGER'); } catch { /* ustun allaqachon bor */ }
+db.exec('CREATE TABLE IF NOT EXISTS reads (sender TEXT, reader TEXT, uid TEXT, PRIMARY KEY (sender, reader, uid))');
 const findUser = (name) => db.prepare('SELECT * FROM users WHERE name = ?').get(name);
 const addUser = (name, salt, hash) => db.prepare('INSERT OR IGNORE INTO users (name, salt, hash) VALUES (?, ?, ?)').run(name, salt, hash);
 
@@ -114,6 +117,7 @@ wss.on('connection', (ws) => {
         db.prepare('UPDATE users SET pub = ? WHERE name = ?').run(m.key, ws.name);
         sendUsers();
         db.prepare('SELECT * FROM messages WHERE recipient = ? ORDER BY id').all(ws.name).forEach((r) => deliver(ws, r));
+        db.prepare('SELECT * FROM reads WHERE sender = ?').all(ws.name).forEach((r) => send(ws, { type: 'read', from: r.reader, uid: r.uid }));
       } else if (m.type === 'msg' && isText(m.to, 20) && isText(m.uid, 40) && isText(m.iv, 24) && isText(m.data, 3800000)) {
         const me = findUser(ws.name);
         if (!me.pub || m.to === ws.name || !findUser(m.to)) return;
@@ -127,6 +131,12 @@ wss.on('connection', (ws) => {
         send(ws, { type: 'sent', uid: m.uid, ts });
         const other = online.get(m.to);
         if (other) deliver(other, { id: Number(lastInsertRowid), sender: ws.name, uid: m.uid, iv: m.iv, data: m.data, spub: me.pub, ts });
+      } else if (m.type === 'read' && isText(m.to, 20) && isText(m.uid, 40) && findUser(m.to)) {
+        db.prepare('INSERT OR IGNORE INTO reads VALUES (?, ?, ?)').run(m.to, ws.name, m.uid);
+        const other = online.get(m.to);
+        if (other) send(other, { type: 'read', from: ws.name, uid: m.uid });
+      } else if (m.type === 'readack' && isText(m.from, 20) && isText(m.uid, 40)) {
+        db.prepare('DELETE FROM reads WHERE sender = ? AND reader = ? AND uid = ?').run(ws.name, m.from, m.uid);
       } else if (m.type === 'ack') {
         // Qabul qiluvchi ochib bo‘lgach, xabar serverdan o‘chadi
         db.prepare('DELETE FROM messages WHERE id = ? AND recipient = ?').run(Number(m.id), ws.name);
@@ -161,5 +171,5 @@ server.on('error', (e) => {
 
 server.listen(PORT, () => {
   console.log(`Server ishlayapti: http://localhost:${PORT}`);
-  console.log(`Taklif kodi: ${CODE}`);
+  if (!process.env.INVITE_CODE) console.log(`Taklif kodi: ${CODE}`);
 });
