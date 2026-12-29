@@ -16,8 +16,10 @@ try {
   console.log('Baza ochilmadi. Node.js 24 kerak (tekshirish: node -v).', e.message);
   process.exit(1);
 }
+try { db.exec('ALTER TABLE users ADD COLUMN pub TEXT'); } catch { /* ustun allaqachon bor */ }
+db.exec('CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT, recipient TEXT, uid TEXT, iv TEXT, data TEXT, spub TEXT)');
 const findUser = (name) => db.prepare('SELECT * FROM users WHERE name = ?').get(name);
-const addUser = (name, salt, hash) => db.prepare('INSERT OR IGNORE INTO users VALUES (?, ?, ?)').run(name, salt, hash);
+const addUser = (name, salt, hash) => db.prepare('INSERT OR IGNORE INTO users (name, salt, hash) VALUES (?, ?, ?)').run(name, salt, hash);
 
 // Eski users.json dagi hisoblar bazaga ko‘chiriladi (fayl o‘chirilmaydi)
 const OLD = path.join(__dirname, 'users.json');
@@ -80,23 +82,15 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
 const online = new Map(); // ism -> ulanish
 const send = (ws, obj) => ws.send(JSON.stringify(obj));
-// Ikkalasi bir-birini tanlagan bo‘lsagina sherik hisoblanadi
-const partner = (ws) => {
-  const other = online.get(ws.to);
-  return other && other.to === ws.name ? other : null;
-};
 function sendUsers() {
-  const names = db.prepare('SELECT name FROM users ORDER BY name').all().map((u) => u.name);
+  const all = db.prepare('SELECT name, pub FROM users ORDER BY name').all();
   online.forEach((ws, me) => send(ws, {
     type: 'users',
-    list: names.filter((n) => n !== me).map((n) => ({ name: n, online: online.has(n), waiting: online.get(n)?.to === me })),
+    list: all.filter((u) => u.name !== me).map((u) => ({ name: u.name, pub: u.pub, online: online.has(u.name) })),
   }));
 }
-function leave(ws) {
-  const other = partner(ws);
-  ws.to = null;
-  if (other) send(other, { type: 'left', from: ws.name });
-}
+const deliver = (ws, r) => send(ws, { type: 'msg', id: r.id, from: r.sender, uid: r.uid, iv: r.iv, data: r.data, spub: r.spub });
+const isText = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 
 wss.on('connection', (ws) => {
   ws.alive = true;
@@ -104,9 +98,8 @@ wss.on('connection', (ws) => {
   ws.on('error', (e) => console.log('Ulanish xatosi:', e.message));
 
   ws.on('message', (raw) => {
-    let m;
     try {
-      m = JSON.parse(raw);
+      const m = JSON.parse(raw);
       if (!ws.name) {
         if (m.type !== 'join') return;
         const result = auth(m);
@@ -114,23 +107,27 @@ wss.on('connection', (ws) => {
         if (online.has(result.name)) return send(ws, { type: 'error', text: 'Bu hisob allaqachon ulangan.' });
         ws.name = result.name;
         online.set(ws.name, ws);
-        send(ws, { type: 'ok' });
-        return sendUsers();
+        return send(ws, { type: 'ok' });
       }
-      if (m.type === 'open') {
-        if (m.to === ws.name || !findUser(String(m.to))) return;
-        leave(ws);
-        ws.to = m.to;
-        const other = partner(ws);
-        if (other) {
-          send(ws, { type: 'ready', peer: other.name });
-          send(other, { type: 'ready', peer: ws.name });
+      if (m.type === 'pubkey' && isText(m.key, 120)) {
+        db.prepare('UPDATE users SET pub = ? WHERE name = ?').run(m.key, ws.name);
+        sendUsers();
+        db.prepare('SELECT * FROM messages WHERE recipient = ? ORDER BY id').all(ws.name).forEach((r) => deliver(ws, r));
+      } else if (m.type === 'msg' && isText(m.to, 20) && isText(m.uid, 40) && isText(m.iv, 24) && isText(m.data, 12000)) {
+        const me = findUser(ws.name);
+        if (!me.pub || m.to === ws.name || !findUser(m.to)) return;
+        if (db.prepare('SELECT COUNT(*) AS n FROM messages WHERE recipient = ?').get(m.to).n >= 500) {
+          return send(ws, { type: 'error', text: 'Suhbatdoshning navbati to‘lgan.' });
         }
-        return sendUsers();
+        const { lastInsertRowid } = db.prepare('INSERT INTO messages (sender, recipient, uid, iv, data, spub) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(ws.name, m.to, m.uid, m.iv, m.data, me.pub);
+        send(ws, { type: 'sent', uid: m.uid });
+        const other = online.get(m.to);
+        if (other) deliver(other, { id: Number(lastInsertRowid), sender: ws.name, uid: m.uid, iv: m.iv, data: m.data, spub: me.pub });
+      } else if (m.type === 'ack') {
+        // Qabul qiluvchi ochib bo‘lgach, xabar serverdan o‘chadi
+        db.prepare('DELETE FROM messages WHERE id = ? AND recipient = ?').run(Number(m.id), ws.name);
       }
-      // Server faqat uzatadi: ochiq kalit va shifrlangan xabar
-      const other = partner(ws);
-      if (other && m.to === ws.to && (m.type === 'key' || m.type === 'msg')) send(other, { ...m, from: ws.name });
     } catch (e) {
       console.log('Xabarni qayta ishlashda xato:', e.message);
     }
@@ -138,7 +135,6 @@ wss.on('connection', (ws) => {
 
   ws.on('close', () => {
     if (!ws.name) return;
-    leave(ws);
     online.delete(ws.name);
     sendUsers();
   });
