@@ -1,7 +1,16 @@
 const $ = (id) => document.getElementById(id);
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-const toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+// Katta fayllar uchun bo‘lib-bo‘lib kodlanadi
+function toB64(buf) {
+  const bytes = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(s);
+}
+const FILE_MARK = '\u0001F'; // shifr ichidagi xabar fayl ekanini bildiradi
+const MAX_FILE = 2 * 1024 * 1024;
+const fileKey = (uid) => 'f:' + myName + ':' + uid;
 const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const EC = { name: 'ECDH', namedCurve: 'P-256' };
 
@@ -50,18 +59,48 @@ function loadHistory(peer) {
   } catch { return []; }
 }
 
+async function showFile(li, h) {
+  try {
+    const blob = await keyStore('readonly', (s) => s.get(fileKey(h.uid)));
+    if (!blob) return li.append('Fayl topilmadi.');
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = h.file;
+    if (blob.type.startsWith('image/')) {
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = h.file;
+      link.append(img);
+    } else {
+      link.textContent = '📄 ' + h.file;
+    }
+    li.append(link);
+    li.scrollIntoView();
+  } catch { li.append('Faylni o‘qib bo‘lmadi.'); }
+}
+
 function showMessage(h) {
   const li = document.createElement('li');
-  li.textContent = h.mine ? h.text : peerName + ': ' + h.text; // matn kod sifatida ishlamaydi
+  li.textContent = (h.mine ? '' : peerName + ': ') + (h.file ? '' : h.text); // matn kod sifatida ishlamaydi
   if (h.mine) li.className = 'mine';
   $('messages').append(li);
+  if (h.file) showFile(li, h);
   li.scrollIntoView();
 }
 
-function saveMessage(peer, entry) {
-  const list = loadHistory(peer);
-  if (entry.uid && list.some((h) => h.uid === entry.uid)) return; // takror
-  localStorage.setItem(storeKey(peer), JSON.stringify([...list, entry].slice(-500)));
+// Matn yoki faylni tarixga yozadi
+async function saveMessage(peer, uid, mine, plain) {
+  if (loadHistory(peer).some((h) => h.uid === uid)) return; // takror
+  let entry = { uid, mine, text: plain };
+  if (plain.startsWith(FILE_MARK)) {
+    const f = JSON.parse(plain.slice(FILE_MARK.length));
+    // Faqat oddiy rasm turlari sahifada ochiladi, qolgani yuklab olinadi
+    const type = /^image\/(png|jpeg|gif|webp)$/.test(f.type) ? f.type : 'application/octet-stream';
+    await keyStore('readwrite', (s) => s.put(new Blob([fromB64(f.data)], { type }), fileKey(uid)));
+    entry = { uid, mine, file: String(f.name).slice(0, 100) };
+  }
+  localStorage.setItem(storeKey(peer), JSON.stringify([...loadHistory(peer), entry].slice(-500)));
   if (peer === peerName) showMessage(entry);
 }
 
@@ -74,7 +113,7 @@ function keyChanged(peer, pub) {
 }
 
 function setChat(on) {
-  $('text').disabled = $('sendBtn').disabled = !on;
+  $('text').disabled = $('sendBtn').disabled = $('fileBtn').disabled = !on;
   $('safety').hidden = !on;
 }
 
@@ -129,14 +168,14 @@ async function handle(m) {
     if (peerName && users.find((u) => u.name === peerName)?.pub !== before) await openChat(peerName);
   } else if (m.type === 'sent') {
     const p = pending.get(m.uid);
-    if (p) { pending.delete(m.uid); saveMessage(p.peer, { uid: m.uid, text: p.text, mine: true }); }
+    if (p) { pending.delete(m.uid); await saveMessage(p.peer, m.uid, true, p.plain); }
   } else if (m.type === 'msg') {
     try {
       const plain = await crypto.subtle.decrypt(
         { name: 'AES-GCM', iv: fromB64(m.iv), additionalData: enc.encode(m.from + '>' + myName + ':' + m.uid) },
         await sharedKey(m.spub), fromB64(m.data));
       const changed = keyChanged(m.from, m.spub);
-      saveMessage(m.from, { uid: m.uid, text: dec.decode(plain), mine: false });
+      await saveMessage(m.from, m.uid, false, dec.decode(plain));
       ws.send(JSON.stringify({ type: 'ack', id: m.id }));
       if (changed) setStatus('DIQQAT: ' + m.from + ' kaliti o‘zgargan. Xavfsizlik kodini solishtiring.');
       else if (m.from !== peerName) setStatus(m.from + 'dan yangi xabar bor.');
@@ -171,23 +210,42 @@ $('joinForm').addEventListener('submit', (e) => {
   };
 });
 
-$('sendForm').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const text = $('text').value.trim();
+function sendPlain(plain, onFail) {
   const to = peerName;
   const key = aesKey;
-  if (!text || !key) return;
-  $('text').value = '';
+  if (!key) return;
   outbox = outbox.then(async () => {
     const uid = crypto.randomUUID();
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const data = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv, additionalData: enc.encode(myName + '>' + to + ':' + uid) }, key, enc.encode(text));
+      { name: 'AES-GCM', iv, additionalData: enc.encode(myName + '>' + to + ':' + uid) }, key, enc.encode(plain));
     if (ws.readyState !== WebSocket.OPEN) throw new Error('uzilgan');
-    pending.set(uid, { peer: to, text });
+    pending.set(uid, { peer: to, plain });
     ws.send(JSON.stringify({ type: 'msg', to, uid, iv: toB64(iv), data: toB64(data) }));
-  }).catch(() => { $('text').value = text; setStatus('Xabar yuborilmadi. Qayta urinib ko‘ring.'); });
+  }).catch(() => { onFail?.(); setStatus('Yuborilmadi. Qayta urinib ko‘ring.'); });
+}
+
+$('sendForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = $('text').value.trim();
+  if (!text || !aesKey) return;
+  $('text').value = '';
+  sendPlain(text, () => { $('text').value = text; });
 });
+
+$('fileBtn').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  const file = $('file').files[0];
+  $('file').value = '';
+  if (!file) return;
+  if (file.size > MAX_FILE) return setStatus('Fayl 2 MB dan katta. Kichikrog‘ini tanlang.');
+  const peer = peerName;
+  try {
+    const data = toB64(await file.arrayBuffer());
+    if (peer !== peerName) return; // suhbat almashgan bo‘lsa, yuborilmaydi
+    sendPlain(FILE_MARK + JSON.stringify({ name: file.name, type: file.type, data }));
+  } catch { setStatus('Faylni o‘qib bo‘lmadi.'); }
+};
 
 const clearBtn = document.createElement('button');
 clearBtn.type = 'button';
@@ -198,6 +256,9 @@ clearBtn.onclick = () => {
     clearBtn.textContent = 'Rostdan o‘chirilsinmi?';
     return;
   }
+  loadHistory(peerName).filter((h) => h.file).forEach((h) => {
+    keyStore('readwrite', (s) => s.delete(fileKey(h.uid))).catch(() => setStatus('Fayl o‘chirilmadi.'));
+  });
   localStorage.removeItem(storeKey(peerName));
   $('messages').replaceChildren();
   clearBtn.textContent = 'Tarixni o‘chirish';

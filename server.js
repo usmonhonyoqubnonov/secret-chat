@@ -79,7 +79,7 @@ const server = http.createServer((req, res) => {
   });
 });
 
-const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
+const wss = new WebSocketServer({ server, maxPayload: 4 * 1024 * 1024 });
 const online = new Map(); // ism -> ulanish
 const send = (ws, obj) => ws.send(JSON.stringify(obj));
 function sendUsers() {
@@ -113,10 +113,11 @@ wss.on('connection', (ws) => {
         db.prepare('UPDATE users SET pub = ? WHERE name = ?').run(m.key, ws.name);
         sendUsers();
         db.prepare('SELECT * FROM messages WHERE recipient = ? ORDER BY id').all(ws.name).forEach((r) => deliver(ws, r));
-      } else if (m.type === 'msg' && isText(m.to, 20) && isText(m.uid, 40) && isText(m.iv, 24) && isText(m.data, 12000)) {
+      } else if (m.type === 'msg' && isText(m.to, 20) && isText(m.uid, 40) && isText(m.iv, 24) && isText(m.data, 3800000)) {
         const me = findUser(ws.name);
         if (!me.pub || m.to === ws.name || !findUser(m.to)) return;
-        if (db.prepare('SELECT COUNT(*) AS n FROM messages WHERE recipient = ?').get(m.to).n >= 500) {
+        if (db.prepare('SELECT COUNT(*) AS n FROM messages WHERE recipient = ?').get(m.to).n >= 500
+            || db.prepare('SELECT COALESCE(SUM(LENGTH(data)), 0) AS s FROM messages WHERE recipient = ?').get(m.to).s > 20000000) {
           return send(ws, { type: 'error', text: 'Suhbatdoshning navbati to‘lgan.' });
         }
         const { lastInsertRowid } = db.prepare('INSERT INTO messages (sender, recipient, uid, iv, data, spub) VALUES (?, ?, ?, ?, ?, ?)')
