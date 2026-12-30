@@ -64,18 +64,23 @@ async function showFile(li, h) {
     const blob = await keyStore('readonly', (s) => s.get(fileKey(h.uid)));
     if (!blob) return li.append('Fayl topilmadi.');
     const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = h.file;
+    let item;
     if (blob.type.startsWith('image/')) {
       const img = document.createElement('img');
       img.src = url;
       img.alt = h.file;
-      link.append(img);
+      item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'thumb';
+      item.onclick = () => openViewer(blob, h.file);
+      item.append(img);
     } else {
-      link.textContent = '📄 ' + h.file;
+      item = document.createElement('a');
+      item.href = url;
+      item.download = h.file;
+      item.textContent = '📄 ' + h.file;
     }
-    li.insertBefore(link, li.querySelector('time'));
+    li.insertBefore(item, li.querySelector('time'));
     li.scrollIntoView();
   } catch { li.append('Faylni o‘qib bo‘lmadi.'); }
 }
@@ -125,7 +130,8 @@ async function saveMessage(peer, uid, mine, plain, ts) {
   entry.read = false;
   localStorage.setItem(storeKey(peer), JSON.stringify([...loadHistory(peer), entry].slice(-500)));
   if (peer === peerName) { showMessage(entry); if (!mine) markRead(); }
-  else if (!mine) { localStorage.setItem(unreadKey(peer), unread(peer) + 1); showUsers(); }
+  else if (!mine) localStorage.setItem(unreadKey(peer), unread(peer) + 1);
+  showUsers();
 }
 
 // Suhbatdoshning kaliti o‘zgargan bo‘lsa, ogohlantiradi
@@ -137,12 +143,17 @@ function keyChanged(peer, pub) {
 }
 
 function setChat(on) {
+  $('sendForm').hidden = !on;
   $('text').disabled = $('sendBtn').disabled = $('fileBtn').disabled = !on;
   $('safety').hidden = !on;
 }
 
 async function openChat(name) {
   peerName = name;
+  document.body.classList.add('chat-open');
+  backBtn.hidden = false;
+  clearBtn.textContent = 'Tarixni o‘chirish';
+  clearBtn.hidden = false;
   localStorage.removeItem(unreadKey(name));
   aesKey = null;
   setChat(false);
@@ -164,15 +175,40 @@ async function openChat(name) {
     : name + ' bilan yozishma.' + (user.online ? '' : ' U oflayn, xabar kutib turadi.'));
 }
 
+function span(className, text) {
+  const el = document.createElement('span');
+  el.className = className;
+  el.textContent = text;
+  return el;
+}
+
+// Oxirgi xabari yangi suhbat tepada turadi
 function showUsers() {
-  $('users').replaceChildren(...users.map((u) => {
+  const rows = users.map((u) => ({ u, last: loadHistory(u.name).at(-1) }));
+  rows.sort((a, b) => (b.last?.ts || 0) - (a.last?.ts || 0) || a.u.name.localeCompare(b.u.name));
+  $('users').replaceChildren(...rows.map(({ u, last }) => {
     const b = document.createElement('button');
     b.type = 'button';
-    b.textContent = u.name + (u.online ? ' (onlayn)' : ' (oflayn)') + (unread(u.name) ? ' • ' + unread(u.name) + ' yangi' : '');
-    b.setAttribute('aria-pressed', u.name === peerName);
+    b.className = 'chat';
+    const preview = !last ? 'Hali xabar yo‘q' : (last.mine ? 'Siz: ' : '') + (last.file ? '📎 ' + last.file : last.text);
+    b.append(
+      span('avatar' + (u.online ? ' online' : ''), u.name[0].toUpperCase()),
+      span('name', u.name),
+      span('when', last?.ts ? timeText(last.ts) : ''),
+      span('preview', preview),
+      span(unread(u.name) ? 'badge' : '', unread(u.name) || ''),
+    );
     b.onclick = () => openChat(u.name).catch(() => setStatus('Suhbatni ochib bo‘lmadi.'));
     return b;
   }));
+}
+
+function showList() {
+  document.body.classList.remove('chat-open');
+  peerName = aesKey = null;
+  setChat(false);
+  clearBtn.hidden = backBtn.hidden = true;
+  $('messages').replaceChildren();
 }
 
 async function handle(m) {
@@ -180,9 +216,7 @@ async function handle(m) {
     setStatus(m.text);
   } else if (m.type === 'ok') {
     $('joinForm').hidden = true;
-    peerName = aesKey = null;
-    $('messages').replaceChildren();
-    setChat(false);
+    showList();
     myKeys = await loadKeys();
     myPub = toB64(await crypto.subtle.exportKey('raw', myKeys.publicKey));
     setStatus(myName + ', suhbatdoshni tanlang.');
@@ -241,6 +275,7 @@ $('joinForm').addEventListener('submit', (e) => {
     if (socket !== ws) return;
     setChat(false);
     $('joinForm').hidden = false;
+    showList();
     $('users').replaceChildren();
     setStatus('Server bilan aloqa uzildi. Qayta "Kirish"ni bosing.');
   };
@@ -270,18 +305,78 @@ $('sendForm').addEventListener('submit', (e) => {
 });
 
 $('fileBtn').onclick = () => $('file').click();
-$('file').onchange = async () => {
-  const file = $('file').files[0];
-  $('file').value = '';
-  if (!file) return;
+async function sendFile(file, peer) {
   if (file.size > MAX_FILE) return setStatus('Fayl 2 MB dan katta. Kichikrog‘ini tanlang.');
-  const peer = peerName;
   try {
     const data = toB64(await file.arrayBuffer());
     if (peer !== peerName) return; // suhbat almashgan bo‘lsa, yuborilmaydi
     sendPlain(FILE_MARK + JSON.stringify({ name: file.name, type: file.type, data }));
   } catch { setStatus('Faylni o‘qib bo‘lmadi.'); }
+}
+$('file').onchange = () => {
+  const file = $('file').files[0];
+  $('file').value = '';
+  if (file) sendFile(file, peerName);
 };
+
+// Rasm oynasi: katta ko‘rish, nusxalash, yuklab olish, yuborishdan oldin tekshirish
+const viewer = document.createElement('dialog');
+document.body.append(viewer);
+
+function makeButton(text, action) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.textContent = text;
+  b.onclick = action;
+  return b;
+}
+
+async function copyImage(blob, button) {
+  try {
+    // Brauzer xotirasiga rasm PNG ko‘rinishida qo‘yiladi
+    const png = (async () => {
+      const bitmap = await createImageBitmap(blob);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      canvas.getContext('2d').drawImage(bitmap, 0, 0);
+      return new Promise((ok) => canvas.toBlob(ok, 'image/png'));
+    })();
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+    button.textContent = 'Nusxalandi ✓';
+  } catch { button.textContent = 'Nusxalab bo‘lmadi'; }
+}
+
+function openViewer(blob, name, onSend) {
+  const url = URL.createObjectURL(blob);
+  const img = document.createElement('img');
+  img.src = url;
+  img.alt = name;
+  const bar = document.createElement('div');
+  if (onSend) {
+    bar.append(makeButton('Yuborish', () => { viewer.close(); onSend(); }));
+  } else {
+    const copy = makeButton('Nusxalash', () => copyImage(blob, copy));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.textContent = 'Yuklab olish';
+    bar.append(copy, link);
+  }
+  bar.append(makeButton(onSend ? 'Bekor qilish' : 'Yopish', () => viewer.close()));
+  viewer.replaceChildren(img, bar);
+  viewer.onclose = () => URL.revokeObjectURL(url);
+  viewer.showModal();
+}
+
+// Ctrl+V bilan rasm: avval ko‘rsatiladi, tasdiqlansa yuboriladi
+document.addEventListener('paste', (e) => {
+  const file = [...(e.clipboardData?.files || [])].find((f) => f.type.startsWith('image/'));
+  if (!file || !aesKey || viewer.open) return;
+  e.preventDefault();
+  const peer = peerName;
+  openViewer(file, file.name || 'rasm.png', () => sendFile(file, peer));
+});
 
 const clearBtn = document.createElement('button');
 clearBtn.type = 'button';
@@ -298,5 +393,12 @@ clearBtn.onclick = () => {
   localStorage.removeItem(storeKey(peerName));
   $('messages').replaceChildren();
   clearBtn.textContent = 'Tarixni o‘chirish';
+  showUsers();
 };
-document.querySelector('header').append(clearBtn);
+const backBtn = document.createElement('button');
+backBtn.type = 'button';
+backBtn.textContent = '← Suhbatlar';
+backBtn.onclick = () => { showList(); showUsers(); setStatus(myName + ', suhbatdoshni tanlang.'); };
+clearBtn.hidden = backBtn.hidden = true;
+document.querySelector('header').append(backBtn, ' ', clearBtn);
+setChat(false);
