@@ -25,6 +25,9 @@ db.exec('CREATE TABLE IF NOT EXISTS reads (sender TEXT, reader TEXT, uid TEXT, P
 for (const col of ['avatar', 'about']) {
   try { db.exec(`ALTER TABLE users ADD COLUMN ${col} TEXT`); } catch { /* ustun allaqachon bor */ }
 }
+for (const col of ['hide_online', 'no_reads']) {
+  try { db.exec(`ALTER TABLE users ADD COLUMN ${col} INTEGER DEFAULT 0`); } catch { /* ustun allaqachon bor */ }
+}
 const findUser = (name) => db.prepare('SELECT * FROM users WHERE name = ?').get(name);
 const addUser = (name, salt, hash) => db.prepare('INSERT OR IGNORE INTO users (name, salt, hash) VALUES (?, ?, ?)').run(name, salt, hash);
 
@@ -90,11 +93,11 @@ const wss = new WebSocketServer({ server, maxPayload: 4 * 1024 * 1024 });
 const online = new Map(); // ism -> ulanish
 const send = (ws, obj) => ws.send(JSON.stringify(obj));
 function sendUsers() {
-  const all = db.prepare('SELECT name, pub, avatar, about FROM users ORDER BY name').all();
+  const all = db.prepare('SELECT name, pub, avatar, about, hide_online, no_reads FROM users ORDER BY name').all();
   online.forEach((ws, me) => send(ws, {
     type: 'users',
     me: all.find((u) => u.name === me),
-    list: all.filter((u) => u.name !== me).map((u) => ({ name: u.name, pub: u.pub, avatar: u.avatar, about: u.about, online: online.has(u.name) })),
+    list: all.filter((u) => u.name !== me).map((u) => ({ name: u.name, pub: u.pub, avatar: u.avatar, about: u.about, online: !u.hide_online && online.has(u.name) })),
   }));
 }
 const deliver = (ws, r) => send(ws, { type: 'msg', id: r.id, from: r.sender, uid: r.uid, iv: r.iv, data: r.data, spub: r.spub, ts: r.ts });
@@ -136,6 +139,8 @@ wss.on('connection', (ws) => {
         const other = online.get(m.to);
         if (other) deliver(other, { id: Number(lastInsertRowid), sender: ws.name, uid: m.uid, iv: m.iv, data: m.data, spub: me.pub, ts });
       } else if (m.type === 'read' && isText(m.to, 20) && isText(m.uid, 40) && findUser(m.to)) {
+        // Ikki tomondan biri o‘chirgan bo‘lsa, belgi uzatilmaydi
+        if (findUser(ws.name).no_reads || findUser(m.to).no_reads) return;
         db.prepare('INSERT OR IGNORE INTO reads VALUES (?, ?, ?)').run(m.to, ws.name, m.uid);
         const other = online.get(m.to);
         if (other) send(other, { type: 'read', from: ws.name, uid: m.uid });
@@ -147,6 +152,23 @@ wss.on('connection', (ws) => {
         db.prepare('UPDATE users SET about = ?, avatar = COALESCE(?, avatar) WHERE name = ?')
           .run(String(m.about || '').slice(0, 140), avatar, ws.name);
         sendUsers();
+      } else if (m.type === 'settings') {
+        db.prepare('UPDATE users SET hide_online = ?, no_reads = ? WHERE name = ?').run(m.hideOnline ? 1 : 0, m.noReads ? 1 : 0, ws.name);
+        sendUsers();
+        send(ws, { type: 'notice', text: 'Sozlamalar saqlandi.' });
+      } else if (m.type === 'password') {
+        const notice = (text) => send(ws, { type: 'notice', text });
+        const next = String(m.next || '');
+        const u = findUser(ws.name);
+        if (blocked('u:' + ws.name)) return notice('Ko‘p xato urinish. 5 daqiqa kuting.');
+        if (next.length < 8 || next.length > 64) return notice('Yangi parol 8–64 belgidan iborat bo‘lsin.');
+        if (!crypto.timingSafeEqual(hashOf(String(m.old || ''), u.salt), Buffer.from(u.hash, 'hex'))) {
+          fail('u:' + ws.name);
+          return notice('Eski parol noto‘g‘ri.');
+        }
+        const salt = crypto.randomBytes(16).toString('hex');
+        db.prepare('UPDATE users SET salt = ?, hash = ? WHERE name = ?').run(salt, hashOf(next, salt).toString('hex'), ws.name);
+        notice('Parol almashtirildi.');
       } else if (m.type === 'ack') {
         // Qabul qiluvchi ochib bo‘lgach, xabar serverdan o‘chadi
         db.prepare('DELETE FROM messages WHERE id = ? AND recipient = ?').run(Number(m.id), ws.name);

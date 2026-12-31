@@ -229,6 +229,8 @@ async function handle(m) {
     myPub = toB64(await crypto.subtle.exportKey('raw', myKeys.publicKey));
     setStatus(myName + ', suhbatdoshni tanlang.');
     ws.send(JSON.stringify({ type: 'pubkey', key: myPub }));
+  } else if (m.type === 'notice') {
+    setStatus(m.text);
   } else if (m.type === 'users') {
     const before = users.find((u) => u.name === peerName)?.pub;
     users = m.list;
@@ -440,6 +442,7 @@ function openMenu() {
   menu.replaceChildren(face, span('name', myName),
     makeButton('👤 Mening profilim', () => { menu.close(); openProfile(); }),
     theme,
+    makeButton('⚙️ Sozlamalar va maxfiylik', () => { menu.close(); openSettings(); }),
     makeButton('🚪 Chiqish', logout),
     makeButton('✕ Yopish', () => menu.close()));
   menu.showModal();
@@ -500,3 +503,40 @@ function openProfile() {
 const menuBtn = makeButton('☰ Menyu', openMenu);
 menuBtn.hidden = true;
 document.querySelector('header').append(menuBtn);
+
+const settings = panel('settings');
+
+function field(type, placeholder) {
+  const i = document.createElement('input');
+  i.type = type;
+  i.placeholder = placeholder;
+  return i;
+}
+
+function toggle(text, checked) {
+  const label = document.createElement('label');
+  const box = field('checkbox', '');
+  box.checked = checked;
+  label.append(box, ' ' + text);
+  return { label, box };
+}
+
+function openSettings() {
+  const hide = toggle('Onlayn holatimni yashirish', !!me.hide_online);
+  const reads = toggle('“O‘qildi” belgisini o‘chirish', !!me.no_reads);
+  const oldPass = field('password', 'Eski parol');
+  const newPass = field('password', 'Yangi parol (kamida 8 belgi)');
+  const send = (data) => {
+    if (ws?.readyState !== WebSocket.OPEN) return setStatus('Aloqa uzilgan.');
+    ws.send(JSON.stringify(data));
+    settings.close();
+  };
+  settings.replaceChildren(
+    span('name', 'Maxfiylik'), hide.label, reads.label,
+    span('note', 'Belgini o‘chirsangiz, boshqalarnikini ham ko‘rmaysiz.'),
+    makeButton('Saqlash', () => send({ type: 'settings', hideOnline: hide.box.checked, noReads: reads.box.checked })),
+    span('name', 'Parolni almashtirish'), oldPass, newPass,
+    makeButton('Parolni almashtirish', () => send({ type: 'password', old: oldPass.value, next: newPass.value })),
+    makeButton('✕ Yopish', () => settings.close()));
+  settings.showModal();
+}
