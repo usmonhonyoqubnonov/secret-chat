@@ -16,6 +16,16 @@ const EC = { name: 'ECDH', namedCurve: 'P-256' };
 
 let ws, myName, peerName, myKeys, myPub, aesKey;
 let users = [];
+const GROUP_MARK = '\u0001G'; // shifr ichidagi guruh xabari belgisi
+const isGroup = (id) => String(id).startsWith('#');
+function loadGroups() {
+  try { return JSON.parse(localStorage.getItem('guruhlar:' + myName)) || {}; } catch { return {}; }
+}
+function saveGroup(id, group) {
+  localStorage.setItem('guruhlar:' + myName, JSON.stringify({ ...loadGroups(), [id]: group }));
+}
+const SAVED = '~saved'; // foydalanuvchi ismida ~ bo‘lmaydi
+const EMOJI_ONLY = /^(?:\p{Extended_Pictographic}[\p{Emoji_Modifier}\uFE0F\u200D\p{Extended_Pictographic}]*){1,3}$/u;
 let me = {};
 function setAvatar(el, name, avatar) {
   el.textContent = avatar ? '' : name[0].toUpperCase();
@@ -96,13 +106,21 @@ const timeText = (ts) => new Date(ts).toLocaleString('uz-UZ', { day: '2-digit', 
 
 function showMessage(h) {
   const li = document.createElement('li');
-  li.textContent = (h.mine ? '' : peerName + ': ') + (h.file ? '' : h.text); // matn kod sifatida ishlamaydi
+  const emoji = !h.file && EMOJI_ONLY.test(h.text);
+  li.textContent = (h.mine || h.from ? '' : peerName + ': ') + (h.file || emoji ? '' : h.text); // matn kod sifatida ishlamaydi
+  if (emoji) li.append(span('emoji' + (/[❤💙💚💛💜🧡🖤]/u.test(h.text) ? ' beat' : /[😂🤣😡]/u.test(h.text) ? ' shake' : ''), h.text));
   if (h.mine) li.className = 'mine';
+  // Guruhda ism bosilsa, shu odam bilan shaxsiy suhbat ochiladi
+  if (h.from && !h.mine) {
+    const who = makeButton(h.from, () => openChat(h.from).catch(() => setStatus('Suhbatni ochib bo‘lmadi.')));
+    who.className = 'sender';
+    li.prepend(who);
+  }
   li.dataset.uid = h.uid;
   $('messages').append(li);
   if (h.ts) {
     const time = document.createElement('time');
-    time.textContent = timeText(h.ts) + (h.mine ? (h.read ? ' ✓✓' : ' ✓') : '');
+    time.textContent = timeText(h.ts) + (h.mine && peerName !== SAVED && !isGroup(peerName) ? (h.read ? ' ✓✓' : ' ✓') : '');
     li.append(time);
   }
   if (h.file) showFile(li, h);
@@ -111,7 +129,7 @@ function showMessage(h) {
 
 // Ochiq suhbatda ko‘rilgan xabarlar uchun "o‘qildi" yuboradi
 function markRead() {
-  if (document.hidden || !peerName || ws?.readyState !== WebSocket.OPEN) return;
+  if (document.hidden || !peerName || isGroup(peerName) || peerName === SAVED || ws?.readyState !== WebSocket.OPEN) return;
   const list = loadHistory(peerName);
   const fresh = list.filter((h) => !h.mine && h.read === false);
   if (!fresh.length) return;
@@ -121,7 +139,7 @@ function markRead() {
 document.addEventListener('visibilitychange', markRead);
 
 // Matn yoki faylni tarixga yozadi
-async function saveMessage(peer, uid, mine, plain, ts) {
+async function saveMessage(peer, uid, mine, plain, ts, from) {
   if (loadHistory(peer).some((h) => h.uid === uid)) return; // takror
   let entry = { uid, mine, text: plain };
   if (plain.startsWith(FILE_MARK)) {
@@ -132,6 +150,7 @@ async function saveMessage(peer, uid, mine, plain, ts) {
     entry = { uid, mine, file: String(f.name).slice(0, 100) };
   }
   entry.ts = ts;
+  entry.from = from;
   entry.read = false;
   localStorage.setItem(storeKey(peer), JSON.stringify([...loadHistory(peer), entry].slice(-500)));
   if (peer === peerName) { showMessage(entry); if (!mine) markRead(); }
@@ -167,6 +186,20 @@ async function openChat(name) {
   loadHistory(name).forEach(showMessage);
   markRead();
   showUsers();
+  if (name === SAVED) {
+    aesKey = true; // shifr kaliti kerak emas: hech qayerga yuborilmaydi
+    setChat(true);
+    $('safety').hidden = true;
+    return setStatus('Saqlangan xabarlar. Faqat shu brauzerda turadi.');
+  }
+  if (isGroup(name)) {
+    const g = loadGroups()[name.slice(1)];
+    if (!g) return;
+    aesKey = true; // har bir a’zo uchun kalit yuborish paytida olinadi
+    setChat(true);
+    $('safety').hidden = true;
+    return setStatus(g.title + ': ' + g.members.join(', '));
+  }
   const user = users.find((u) => u.name === name);
   if (!user?.pub) return setStatus(name + ' hali yangi versiyaga kirmagan. Bir marta kirishi kerak.');
   const key = await sharedKey(user.pub);
@@ -190,7 +223,8 @@ function span(className, text) {
 
 // Oxirgi xabari yangi suhbat tepada turadi
 function showUsers() {
-  const rows = users.map((u) => ({ u, last: loadHistory(u.name).at(-1) }));
+  const list = [...users, ...Object.entries(loadGroups()).map(([id, g]) => ({ name: '#' + id, title: g.title }))];
+  const rows = list.map((u) => ({ u, last: loadHistory(u.name).at(-1) }));
   rows.sort((a, b) => (b.last?.ts || 0) - (a.last?.ts || 0) || a.u.name.localeCompare(b.u.name));
   $('users').replaceChildren(...rows.map(({ u, last }) => {
     const b = document.createElement('button');
@@ -199,18 +233,20 @@ function showUsers() {
     const preview = !last ? (u.about || 'Hali xabar yo‘q') : (last.mine ? 'Siz: ' : '') + (last.file ? '📎 ' + last.file : last.text);
     b.append(
       span('avatar' + (u.online ? ' online' : ''), ''),
-      span('name', u.name),
+      span('name', u.title ? '👥 ' + u.title : u.name),
       span('when', last?.ts ? timeText(last.ts) : ''),
       span('preview', preview),
       span(unread(u.name) ? 'badge' : '', unread(u.name) || ''),
     );
-    setAvatar(b.firstChild, u.name, u.avatar);
+    setAvatar(b.firstChild, u.title || u.name, u.avatar);
     b.onclick = () => openChat(u.name).catch(() => setStatus('Suhbatni ochib bo‘lmadi.'));
     return b;
   }));
 }
 
 function showList() {
+  const bar = $('emojiBar');
+  if (bar) bar.hidden = true;
   menuBtn.hidden = !myName || !$('joinForm').hidden;
   document.body.classList.remove('chat-open');
   peerName = aesKey = null;
@@ -256,7 +292,21 @@ async function handle(m) {
         { name: 'AES-GCM', iv: fromB64(m.iv), additionalData: enc.encode(m.from + '>' + myName + ':' + m.uid) },
         await sharedKey(m.spub), fromB64(m.data));
       const changed = keyChanged(m.from, m.spub);
-      await saveMessage(m.from, m.uid, false, dec.decode(plain), m.ts);
+      const text = dec.decode(plain);
+      if (text.startsWith(GROUP_MARK)) {
+        const g = JSON.parse(text.slice(GROUP_MARK.length));
+        let group = loadGroups()[g.id];
+        if (!group && /^[0-9a-f-]{36}$/.test(g.id) && Array.isArray(g.members)) {
+          group = { title: String(g.title).slice(0, 40), members: g.members.map(String).slice(0, 20) };
+          if (group.members.includes(m.from) && group.members.includes(myName)) saveGroup(g.id, group);
+        }
+        // A’zo bo‘lmagan odamning xabari qabul qilinmaydi
+        if (group?.members.includes(m.from) && group.members.includes(myName)) {
+          await saveMessage('#' + g.id, String(g.mid), false, String(g.body), m.ts, m.from);
+        }
+      } else {
+        await saveMessage(m.from, m.uid, false, text, m.ts);
+      }
       ws.send(JSON.stringify({ type: 'ack', id: m.id }));
       if (changed) setStatus('DIQQAT: ' + m.from + ' kaliti o‘zgargan. Xavfsizlik kodini solishtiring.');
       else if (m.from !== peerName) setStatus(m.from + 'dan yangi xabar bor.');
@@ -292,10 +342,41 @@ $('joinForm').addEventListener('submit', (e) => {
   };
 });
 
+async function encryptFor(to, pub, plain) {
+  const uid = crypto.randomUUID();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: enc.encode(myName + '>' + to + ':' + uid) }, await sharedKey(pub), enc.encode(plain));
+  return { type: 'msg', to, uid, iv: toB64(iv), data: toB64(data) };
+}
+
+function sendGroup(id, plain, onFail) {
+  outbox = outbox.then(async () => {
+    const g = loadGroups()[id];
+    if (ws.readyState !== WebSocket.OPEN) throw new Error('uzilgan');
+    const mid = crypto.randomUUID();
+    const body = GROUP_MARK + JSON.stringify({ id, title: g.title, members: g.members, mid, body: plain });
+    const missed = [];
+    for (const name of g.members.filter((n) => n !== myName)) {
+      const pub = users.find((u) => u.name === name)?.pub;
+      if (pub) ws.send(JSON.stringify(await encryptFor(name, pub, body)));
+      else missed.push(name);
+    }
+    await saveMessage('#' + id, mid, true, plain, Date.now());
+    if (missed.length) setStatus('Bularga yetmadi (hali kirmagan): ' + missed.join(', '));
+  }).catch(() => { onFail?.(); setStatus('Yuborilmadi. Qayta urinib ko‘ring.'); });
+}
+
 function sendPlain(plain, onFail) {
   const to = peerName;
   const key = aesKey;
   if (!key) return;
+  if (isGroup(to)) return sendGroup(to.slice(1), plain, onFail);
+  if (to === SAVED) {
+    saveMessage(SAVED, crypto.randomUUID(), true, plain, Date.now())
+      .catch(() => { onFail?.(); setStatus('Saqlanmadi: brauzer xotirasi to‘lgan yoki yopiq.'); });
+    return;
+  }
   outbox = outbox.then(async () => {
     const uid = crypto.randomUUID();
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -442,6 +523,8 @@ function openMenu() {
   menu.replaceChildren(face, span('name', myName),
     makeButton('👤 Mening profilim', () => { menu.close(); openProfile(); }),
     theme,
+    makeButton('👥 Yangi guruh', () => { menu.close(); openNewGroup(); }),
+    makeButton('🔖 Saqlangan xabarlar', () => { menu.close(); openChat(SAVED); }),
     makeButton('⚙️ Sozlamalar va maxfiylik', () => { menu.close(); openSettings(); }),
     makeButton('🚪 Chiqish', logout),
     makeButton('✕ Yopish', () => menu.close()));
@@ -539,4 +622,39 @@ function openSettings() {
     makeButton('Parolni almashtirish', () => send({ type: 'password', old: oldPass.value, next: newPass.value })),
     makeButton('✕ Yopish', () => settings.close()));
   settings.showModal();
+}
+
+// Emoji paneli: tanlangan emoji matn maydoniga qo‘shiladi
+const emojiBar = document.createElement('div');
+emojiBar.id = 'emojiBar';
+emojiBar.hidden = true;
+emojiBar.append(...['😀', '😂', '😍', '😎', '😢', '😡', '👍', '🙏', '🔥', '🎉', '❤️', '🤝'].map((e) => makeButton(e, () => {
+  $('text').value += e;
+  emojiBar.hidden = true;
+  $('text').focus();
+})));
+$('sendForm').before(emojiBar);
+const emojiBtn = makeButton('😊', () => { emojiBar.hidden = !emojiBar.hidden; });
+emojiBtn.setAttribute('aria-label', 'Emoji tanlash');
+$('text').before(emojiBtn);
+$('sendForm').addEventListener('submit', () => { emojiBar.hidden = true; });
+
+const newGroup = panel('group');
+function openNewGroup() {
+  const title = field('text', 'Guruh nomi');
+  title.maxLength = 40;
+  const members = users.filter((u) => u.pub).map((u) => ({ name: u.name, ...toggle(u.name, false) }));
+  const note = span('note', 'Kamida 2 kishini belgilang.');
+  newGroup.replaceChildren(span('name', 'Yangi guruh'), title, ...members.map((m) => m.label), note,
+    makeButton('Yaratish', () => {
+      const chosen = members.filter((m) => m.box.checked).map((m) => m.name);
+      if (!title.value.trim() || chosen.length < 2) { note.textContent = 'Nom yozing va kamida 2 kishini belgilang.'; return; }
+      if (ws?.readyState !== WebSocket.OPEN) { note.textContent = 'Aloqa uzilgan.'; return; }
+      const id = crypto.randomUUID();
+      saveGroup(id, { title: title.value.trim(), members: [myName, ...chosen] });
+      newGroup.close();
+      openChat('#' + id).then(() => sendGroup(id, 'Guruh yaratildi 👋'));
+    }),
+    makeButton('✕ Yopish', () => newGroup.close()));
+  newGroup.showModal();
 }

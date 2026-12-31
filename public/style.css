@@ -61,3 +61,16 @@ dialog.drawer { margin: 0 auto 0 0; height: 100%; max-height: 100%; border-radiu
 .note { font-size: .8rem; opacity: .7; text-align: center; }
 dialog.panel label { width: 100%; }
 dialog.panel label input { flex: none; }
+#emojiBar { display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; }
+#emojiBar[hidden] { display: none; }
+#emojiBar button { background: none; font-size: 1.5rem; padding: 6px; }
+.emoji { display: inline-block; font-size: 3rem; line-height: 1.2; animation: bounce 1.2s ease-in-out infinite; }
+.emoji.beat { animation-name: beat; }
+.emoji.shake { animation: shake .5s ease-in-out infinite; }
+@keyframes bounce { 50% { transform: translateY(-7px); } }
+@keyframes beat { 30% { transform: scale(1.25); } }
+@keyframes shake { 25% { transform: rotate(-10deg); } 75% { transform: rotate(10deg); } }
+@media (prefers-reduced-motion: reduce) { .emoji { animation: none; } }
+.sender { display: block; padding: 0; background: none; border-radius: 0; color: var(--mine); font-weight: 600; }
+:root[data-theme="dark"] .sender { color: #6fd3d6; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .sender { color: #6fd3d6; } }
