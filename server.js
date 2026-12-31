@@ -22,6 +22,9 @@ try { db.exec('ALTER TABLE users ADD COLUMN pub TEXT'); } catch { /* ustun allaq
 db.exec('CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT, recipient TEXT, uid TEXT, iv TEXT, data TEXT, spub TEXT)');
 try { db.exec('ALTER TABLE messages ADD COLUMN ts INTEGER'); } catch { /* ustun allaqachon bor */ }
 db.exec('CREATE TABLE IF NOT EXISTS reads (sender TEXT, reader TEXT, uid TEXT, PRIMARY KEY (sender, reader, uid))');
+for (const col of ['avatar', 'about']) {
+  try { db.exec(`ALTER TABLE users ADD COLUMN ${col} TEXT`); } catch { /* ustun allaqachon bor */ }
+}
 const findUser = (name) => db.prepare('SELECT * FROM users WHERE name = ?').get(name);
 const addUser = (name, salt, hash) => db.prepare('INSERT OR IGNORE INTO users (name, salt, hash) VALUES (?, ?, ?)').run(name, salt, hash);
 
@@ -87,10 +90,11 @@ const wss = new WebSocketServer({ server, maxPayload: 4 * 1024 * 1024 });
 const online = new Map(); // ism -> ulanish
 const send = (ws, obj) => ws.send(JSON.stringify(obj));
 function sendUsers() {
-  const all = db.prepare('SELECT name, pub FROM users ORDER BY name').all();
+  const all = db.prepare('SELECT name, pub, avatar, about FROM users ORDER BY name').all();
   online.forEach((ws, me) => send(ws, {
     type: 'users',
-    list: all.filter((u) => u.name !== me).map((u) => ({ name: u.name, pub: u.pub, online: online.has(u.name) })),
+    me: all.find((u) => u.name === me),
+    list: all.filter((u) => u.name !== me).map((u) => ({ name: u.name, pub: u.pub, avatar: u.avatar, about: u.about, online: online.has(u.name) })),
   }));
 }
 const deliver = (ws, r) => send(ws, { type: 'msg', id: r.id, from: r.sender, uid: r.uid, iv: r.iv, data: r.data, spub: r.spub, ts: r.ts });
@@ -137,6 +141,12 @@ wss.on('connection', (ws) => {
         if (other) send(other, { type: 'read', from: ws.name, uid: m.uid });
       } else if (m.type === 'readack' && isText(m.from, 20) && isText(m.uid, 40)) {
         db.prepare('DELETE FROM reads WHERE sender = ? AND reader = ? AND uid = ?').run(ws.name, m.from, m.uid);
+      } else if (m.type === 'profile') {
+        const avatar = typeof m.avatar === 'string' && m.avatar.length <= 60000
+          && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(m.avatar) ? m.avatar : null;
+        db.prepare('UPDATE users SET about = ?, avatar = COALESCE(?, avatar) WHERE name = ?')
+          .run(String(m.about || '').slice(0, 140), avatar, ws.name);
+        sendUsers();
       } else if (m.type === 'ack') {
         // Qabul qiluvchi ochib bo‘lgach, xabar serverdan o‘chadi
         db.prepare('DELETE FROM messages WHERE id = ? AND recipient = ?').run(Number(m.id), ws.name);
@@ -162,6 +172,7 @@ setInterval(() => {
   });
 }, 30000);
 
+wss.on('error', () => {}); // xatoni quyidagi server.on ko‘rsatadi
 server.on('error', (e) => {
   console.log(e.code === 'EADDRINUSE'
     ? `${PORT}-port band. Eski terminalda Ctrl+C bosing.`

@@ -16,6 +16,11 @@ const EC = { name: 'ECDH', namedCurve: 'P-256' };
 
 let ws, myName, peerName, myKeys, myPub, aesKey;
 let users = [];
+let me = {};
+function setAvatar(el, name, avatar) {
+  el.textContent = avatar ? '' : name[0].toUpperCase();
+  el.style.backgroundImage = avatar ? `url("${avatar}")` : '';
+}
 const pending = new Map(); // server hali tasdiqlamagan xabarlar
 let inbox = Promise.resolve();
 let outbox = Promise.resolve();
@@ -151,6 +156,7 @@ function setChat(on) {
 async function openChat(name) {
   peerName = name;
   document.body.classList.add('chat-open');
+  menuBtn.hidden = true;
   backBtn.hidden = false;
   clearBtn.textContent = 'Tarixni o‘chirish';
   clearBtn.hidden = false;
@@ -190,20 +196,22 @@ function showUsers() {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'chat';
-    const preview = !last ? 'Hali xabar yo‘q' : (last.mine ? 'Siz: ' : '') + (last.file ? '📎 ' + last.file : last.text);
+    const preview = !last ? (u.about || 'Hali xabar yo‘q') : (last.mine ? 'Siz: ' : '') + (last.file ? '📎 ' + last.file : last.text);
     b.append(
-      span('avatar' + (u.online ? ' online' : ''), u.name[0].toUpperCase()),
+      span('avatar' + (u.online ? ' online' : ''), ''),
       span('name', u.name),
       span('when', last?.ts ? timeText(last.ts) : ''),
       span('preview', preview),
       span(unread(u.name) ? 'badge' : '', unread(u.name) || ''),
     );
+    setAvatar(b.firstChild, u.name, u.avatar);
     b.onclick = () => openChat(u.name).catch(() => setStatus('Suhbatni ochib bo‘lmadi.'));
     return b;
   }));
 }
 
 function showList() {
+  menuBtn.hidden = !myName || !$('joinForm').hidden;
   document.body.classList.remove('chat-open');
   peerName = aesKey = null;
   setChat(false);
@@ -224,6 +232,7 @@ async function handle(m) {
   } else if (m.type === 'users') {
     const before = users.find((u) => u.name === peerName)?.pub;
     users = m.list;
+    me = m.me || {};
     showUsers();
     if (peerName && users.find((u) => u.name === peerName)?.pub !== before) await openChat(peerName);
   } else if (m.type === 'sent') {
@@ -402,3 +411,92 @@ backBtn.onclick = () => { showList(); showUsers(); setStatus(myName + ', suhbatd
 clearBtn.hidden = backBtn.hidden = true;
 document.querySelector('header').append(backBtn, ' ', clearBtn);
 setChat(false);
+
+// Tungi rejim: tanlov shu brauzerda eslab qolinadi
+const darkNow = () => (document.documentElement.dataset.theme
+  || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) === 'dark';
+try { document.documentElement.dataset.theme = localStorage.getItem('tema') || ''; } catch { /* xotira yopiq */ }
+
+function panel(className) {
+  const d = document.createElement('dialog');
+  d.className = 'panel ' + className;
+  document.body.append(d);
+  return d;
+}
+const menu = panel('drawer');
+const profile = panel('profile');
+
+function openMenu() {
+  const face = span('avatar', '');
+  setAvatar(face, myName, me.avatar);
+  const theme = makeButton('', () => {
+    const next = darkNow() ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem('tema', next);
+    theme.textContent = label();
+  });
+  const label = () => (darkNow() ? '☀️ Yorug‘ rejim' : '🌙 Tungi rejim');
+  theme.textContent = label();
+  menu.replaceChildren(face, span('name', myName),
+    makeButton('👤 Mening profilim', () => { menu.close(); openProfile(); }),
+    theme,
+    makeButton('🚪 Chiqish', logout),
+    makeButton('✕ Yopish', () => menu.close()));
+  menu.showModal();
+}
+
+function logout() {
+  const socket = ws;
+  ws = null;
+  socket?.close();
+  menu.close();
+  $('joinForm').hidden = false;
+  $('password').value = '';
+  $('users').replaceChildren();
+  showList();
+  setStatus('Hisobdan chiqdingiz.');
+}
+
+// Rasm kvadrat qilib kichraytiriladi (160×160)
+async function smallPhoto(file) {
+  const bitmap = await createImageBitmap(file);
+  const side = Math.min(bitmap.width, bitmap.height);
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 160;
+  canvas.getContext('2d').drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, 160, 160);
+  return canvas.toDataURL('image/jpeg', 0.8);
+}
+
+function openProfile() {
+  let photo = null;
+  const face = span('avatar big', '');
+  setAvatar(face, myName, me.avatar);
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.accept = 'image/*';
+  picker.hidden = true;
+  const note = span('note', 'Rasm va yozuvni barcha foydalanuvchilar ko‘radi.');
+  picker.onchange = async () => {
+    try {
+      photo = await smallPhoto(picker.files[0]);
+      setAvatar(face, myName, photo);
+    } catch { note.textContent = 'Bu rasmni ochib bo‘lmadi.'; }
+  };
+  const about = document.createElement('input');
+  about.maxLength = 140;
+  about.placeholder = 'Men haqimda';
+  about.value = me.about || '';
+  profile.replaceChildren(face, span('name', myName), picker,
+    makeButton('📷 Rasm tanlash', () => picker.click()), about, note,
+    makeButton('Saqlash', () => {
+      if (ws?.readyState !== WebSocket.OPEN) { note.textContent = 'Aloqa uzilgan.'; return; }
+      ws.send(JSON.stringify({ type: 'profile', about: about.value.trim(), avatar: photo }));
+      profile.close();
+    }),
+    makeButton('Bekor qilish', () => profile.close()));
+  profile.showModal();
+}
+
+const menuBtn = makeButton('☰ Menyu', openMenu);
+menuBtn.hidden = true;
+document.querySelector('header').append(menuBtn);
