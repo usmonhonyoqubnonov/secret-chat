@@ -16,6 +16,7 @@ const EC = { name: 'ECDH', namedCurve: 'P-256' };
 
 let ws, myName, peerName, myKeys, myPub, aesKey;
 let users = [];
+let iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
 const GROUP_MARK = '\u0001G'; // shifr ichidagi guruh xabari belgisi
 const isGroup = (id) => String(id).startsWith('#');
 function loadGroups() {
@@ -174,6 +175,7 @@ function setChat(on) {
 
 async function openChat(name) {
   peerName = name;
+  $('callBar').hidden = true;
   document.body.classList.add('chat-open');
   menuBtn.hidden = true;
   backBtn.hidden = false;
@@ -196,9 +198,11 @@ async function openChat(name) {
     const g = loadGroups()[name.slice(1)];
     if (!g) return;
     aesKey = true; // har bir a’zo uchun kalit yuborish paytida olinadi
-    setChat(true);
+    const readOnly = g.channel && g.members[0] !== myName;
+    aesKey = readOnly ? null : true;
+    setChat(!readOnly);
     $('safety').hidden = true;
-    return setStatus(g.title + ': ' + g.members.join(', '));
+    return setStatus(readOnly ? g.title + ' kanali. Faqat ' + g.members[0] + ' yozadi.' : g.title + ': ' + g.members.join(', '));
   }
   const user = users.find((u) => u.name === name);
   if (!user?.pub) return setStatus(name + ' hali yangi versiyaga kirmagan. Bir marta kirishi kerak.');
@@ -207,6 +211,7 @@ async function openChat(name) {
   const hex = [...new Uint8Array(hash)].slice(0, 16).map((b) => b.toString(16).padStart(2, '0')).join('');
   if (peerName !== name) return;
   aesKey = key;
+  $('callBar').hidden = false;
   $('safetyCode').textContent = hex.match(/.{4}/g).join(' ');
   setChat(true);
   setStatus(keyChanged(name, user.pub)
@@ -223,7 +228,7 @@ function span(className, text) {
 
 // Oxirgi xabari yangi suhbat tepada turadi
 function showUsers() {
-  const list = [...users, ...Object.entries(loadGroups()).map(([id, g]) => ({ name: '#' + id, title: g.title }))];
+  const list = [...users, ...Object.entries(loadGroups()).map(([id, g]) => ({ name: '#' + id, title: g.title, channel: g.channel }))];
   const rows = list.map((u) => ({ u, last: loadHistory(u.name).at(-1) }));
   rows.sort((a, b) => (b.last?.ts || 0) - (a.last?.ts || 0) || a.u.name.localeCompare(b.u.name));
   $('users').replaceChildren(...rows.map(({ u, last }) => {
@@ -233,7 +238,7 @@ function showUsers() {
     const preview = !last ? (u.about || 'Hali xabar yo‘q') : (last.mine ? 'Siz: ' : '') + (last.file ? '📎 ' + last.file : last.text);
     b.append(
       span('avatar' + (u.online ? ' online' : ''), ''),
-      span('name', u.title ? '👥 ' + u.title : u.name),
+      span('name', u.title ? (u.channel ? '📢 ' : '👥 ') + u.title : u.name),
       span('when', last?.ts ? timeText(last.ts) : ''),
       span('preview', preview),
       span(unread(u.name) ? 'badge' : '', unread(u.name) || ''),
@@ -245,6 +250,7 @@ function showUsers() {
 }
 
 function showList() {
+  if ($('callBar')) $('callBar').hidden = true;
   const bar = $('emojiBar');
   if (bar) bar.hidden = true;
   menuBtn.hidden = !myName || !$('joinForm').hidden;
@@ -259,12 +265,15 @@ async function handle(m) {
   if (m.type === 'error') {
     setStatus(m.text);
   } else if (m.type === 'ok') {
+    iceServers = m.ice || iceServers;
     $('joinForm').hidden = true;
     showList();
     myKeys = await loadKeys();
     myPub = toB64(await crypto.subtle.exportKey('raw', myKeys.publicKey));
     setStatus(myName + ', suhbatdoshni tanlang.');
     ws.send(JSON.stringify({ type: 'pubkey', key: myPub }));
+  } else if (m.type === 'call') {
+    handleCall(m).catch(() => endCall('Qo‘ng‘iroqda xato yuz berdi.', true));
   } else if (m.type === 'notice') {
     setStatus(m.text);
   } else if (m.type === 'users') {
@@ -297,11 +306,11 @@ async function handle(m) {
         const g = JSON.parse(text.slice(GROUP_MARK.length));
         let group = loadGroups()[g.id];
         if (!group && /^[0-9a-f-]{36}$/.test(g.id) && Array.isArray(g.members)) {
-          group = { title: String(g.title).slice(0, 40), members: g.members.map(String).slice(0, 20) };
-          if (group.members.includes(m.from) && group.members.includes(myName)) saveGroup(g.id, group);
+          group = { title: String(g.title).slice(0, 40), members: g.members.map(String).slice(0, 20), channel: !!g.channel };
+          if (group.members.includes(m.from) && group.members.includes(myName) && (!group.channel || group.members[0] === m.from)) saveGroup(g.id, group);
         }
         // A’zo bo‘lmagan odamning xabari qabul qilinmaydi
-        if (group?.members.includes(m.from) && group.members.includes(myName)) {
+        if (group?.members.includes(m.from) && group.members.includes(myName) && (!group.channel || group.members[0] === m.from)) {
           await saveMessage('#' + g.id, String(g.mid), false, String(g.body), m.ts, m.from);
         }
       } else {
@@ -334,6 +343,7 @@ $('joinForm').addEventListener('submit', (e) => {
   };
   socket.onclose = () => {
     if (socket !== ws) return;
+    endCall();
     setChat(false);
     $('joinForm').hidden = false;
     showList();
@@ -355,7 +365,7 @@ function sendGroup(id, plain, onFail) {
     const g = loadGroups()[id];
     if (ws.readyState !== WebSocket.OPEN) throw new Error('uzilgan');
     const mid = crypto.randomUUID();
-    const body = GROUP_MARK + JSON.stringify({ id, title: g.title, members: g.members, mid, body: plain });
+    const body = GROUP_MARK + JSON.stringify({ id, title: g.title, channel: g.channel, members: g.members, mid, body: plain });
     const missed = [];
     for (const name of g.members.filter((n) => n !== myName)) {
       const pub = users.find((u) => u.name === name)?.pub;
@@ -523,7 +533,8 @@ function openMenu() {
   menu.replaceChildren(face, span('name', myName),
     makeButton('👤 Mening profilim', () => { menu.close(); openProfile(); }),
     theme,
-    makeButton('👥 Yangi guruh', () => { menu.close(); openNewGroup(); }),
+    makeButton('👥 Yangi guruh', () => { menu.close(); openNewGroup(false); }),
+    makeButton('📢 Yangi kanal', () => { menu.close(); openNewGroup(true); }),
     makeButton('🔖 Saqlangan xabarlar', () => { menu.close(); openChat(SAVED); }),
     makeButton('⚙️ Sozlamalar va maxfiylik', () => { menu.close(); openSettings(); }),
     makeButton('🚪 Chiqish', logout),
@@ -532,6 +543,7 @@ function openMenu() {
 }
 
 function logout() {
+  endCall('', true);
   const socket = ws;
   ws = null;
   socket?.close();
@@ -640,21 +652,196 @@ $('text').before(emojiBtn);
 $('sendForm').addEventListener('submit', () => { emojiBar.hidden = true; });
 
 const newGroup = panel('group');
-function openNewGroup() {
-  const title = field('text', 'Guruh nomi');
+function openNewGroup(channel) {
+  const kind = channel ? 'Kanal' : 'Guruh';
+  const min = channel ? 1 : 2;
+  const title = field('text', kind + ' nomi');
   title.maxLength = 40;
   const members = users.filter((u) => u.pub).map((u) => ({ name: u.name, ...toggle(u.name, false) }));
-  const note = span('note', 'Kamida 2 kishini belgilang.');
-  newGroup.replaceChildren(span('name', 'Yangi guruh'), title, ...members.map((m) => m.label), note,
+  const note = span('note', 'Kamida ' + min + ' kishini belgilang.');
+  newGroup.replaceChildren(span('name', 'Yangi ' + kind.toLowerCase()), title, ...members.map((m) => m.label), note,
     makeButton('Yaratish', () => {
       const chosen = members.filter((m) => m.box.checked).map((m) => m.name);
-      if (!title.value.trim() || chosen.length < 2) { note.textContent = 'Nom yozing va kamida 2 kishini belgilang.'; return; }
+      if (!title.value.trim() || chosen.length < min) { note.textContent = 'Nom yozing va kamida ' + min + ' kishini belgilang.'; return; }
       if (ws?.readyState !== WebSocket.OPEN) { note.textContent = 'Aloqa uzilgan.'; return; }
       const id = crypto.randomUUID();
-      saveGroup(id, { title: title.value.trim(), members: [myName, ...chosen] });
+      saveGroup(id, { title: title.value.trim(), members: [myName, ...chosen], channel });
       newGroup.close();
-      openChat('#' + id).then(() => sendGroup(id, 'Guruh yaratildi 👋'));
+      openChat('#' + id).then(() => sendGroup(id, kind + ' yaratildi 👋'));
     }),
     makeButton('✕ Yopish', () => newGroup.close()));
   newGroup.showModal();
 }
+
+// Qo‘ng‘iroq (WebRTC): ovoz va video qurilmalar orasida shifrlangan holda o‘tadi
+let call = null;
+const callBox = panel('call');
+const callText = span('name', '');
+const remoteVideo = document.createElement('video');
+const localVideo = document.createElement('video');
+remoteVideo.autoplay = localVideo.autoplay = true;
+remoteVideo.playsInline = localVideo.playsInline = true;
+localVideo.muted = true;
+localVideo.className = 'mini';
+const answerBtn = makeButton('✅ Qabul qilish', () => answerCall().catch((e) => endCall(mediaError(e), true)));
+const hangBtn = makeButton('⛔ Tugatish', () => endCall('Qo‘ng‘iroq tugadi.', true));
+callBox.append(callText, remoteVideo, localVideo, answerBtn, hangBtn);
+callBox.addEventListener('cancel', () => endCall('Qo‘ng‘iroq tugadi.', true));
+
+const mediaError = (e) => (e?.name === 'NotAllowedError' ? 'Mikrofon yoki kameraga ruxsat berilmadi.'
+  : e?.name === 'NotFoundError' ? 'Mikrofon yoki kamera topilmadi.' : 'Qo‘ng‘iroqni boshlab bo‘lmadi.');
+
+async function signal(to, data) {
+  const pub = users.find((u) => u.name === to)?.pub;
+  if (!pub || ws?.readyState !== WebSocket.OPEN) return;
+  const socket = ws;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode('call:' + myName + '>' + to) },
+    await sharedKey(pub), enc.encode(JSON.stringify(data)));
+  socket.send(JSON.stringify({ type: 'call', to, iv: toB64(iv), data: toB64(sealed) }));
+}
+
+function endCall(text, tell) {
+  if (!call) return;
+  const old = call;
+  call = null;
+  if (tell) signal(old.peer, { kind: 'end', id: old.id }).catch(() => {});
+  clearTimeout(old.timer);
+  ring(false);
+  old.stream?.getTracks().forEach((t) => t.stop());
+  old.pc?.close();
+  remoteVideo.srcObject = localVideo.srcObject = null;
+  callBox.close();
+  if (text) setStatus(text);
+}
+
+// Jiringlash va vibratsiya (iPhone brauzerida vibratsiya ishlamaydi)
+let audioCtx, ringTimer;
+document.addEventListener('pointerdown', () => {
+  audioCtx ||= new AudioContext();
+  audioCtx.resume();
+});
+function beep() {
+  navigator.vibrate?.([400, 200, 400]);
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.frequency.value = 660;
+  gain.gain.value = 0.15;
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.8);
+}
+function ring(on) {
+  clearInterval(ringTimer);
+  navigator.vibrate?.(0);
+  if (on) { beep(); ringTimer = setInterval(beep, 2000); }
+}
+const soundBtn = makeButton('🔊 Ovozni yoqish', () => remoteVideo.play().then(() => { soundBtn.hidden = true; }));
+soundBtn.hidden = true;
+callBox.append(soundBtn);
+
+function showCall(text, video, incoming) {
+  soundBtn.hidden = true;
+  ring(incoming);
+  callText.textContent = text;
+  remoteVideo.hidden = localVideo.hidden = !video;
+  // Ovozli qo‘ng‘iroqda video yashirin, lekin ovoz eshitiladi
+  answerBtn.hidden = !incoming;
+  if (!callBox.open) callBox.showModal();
+}
+
+// Qurilmada borini oladi: kamera bo‘lmasa faqat ovoz, mikrofon ham bo‘lmasa faqat tinglash
+async function getMedia(video) {
+  const tries = video ? [{ audio: true, video: true }, { audio: true }, { video: true }] : [{ audio: true }];
+  for (const t of tries) {
+    try { return await navigator.mediaDevices.getUserMedia(t); } catch (e) {
+      if (e.name !== 'NotFoundError') throw e;
+    }
+  }
+  return new MediaStream();
+}
+
+// Kamera va mikrofonni yoqib, ulanish tayyorlaydi
+async function prepare(current) {
+  const stream = await getMedia(current.video);
+  if (call !== current) { stream.getTracks().forEach((t) => t.stop()); return false; }
+  current.stream = stream;
+  localVideo.srcObject = stream;
+  current.pc = new RTCPeerConnection({ iceServers });
+  stream.getTracks().forEach((t) => current.pc.addTrack(t, stream));
+  if (!stream.getAudioTracks().length) setStatus('Mikrofon topilmadi: suhbatdosh sizni eshitmaydi.');
+  current.pc.ontrack = (e) => {
+    remoteVideo.srcObject = e.streams[0];
+    remoteVideo.play().catch(() => { soundBtn.hidden = false; });
+  };
+  current.pc.oniceconnectionstatechange = () => {
+    if (call === current && current.pc.iceConnectionState === 'checking') callText.textContent = 'Ulanmoqda…';
+  };
+  current.pc.onconnectionstatechange = () => {
+    if (call !== current) return;
+    if (current.pc.connectionState === 'connected') { clearTimeout(current.timer); callText.textContent = current.peer + ' bilan gaplashyapsiz' + (current.stream.getAudioTracks().length ? '' : ' (mikrofoningiz yo‘q)'); }
+    if (current.pc.connectionState === 'failed') endCall('Ulanib bo‘lmadi. Tarmoq to‘sayotgan bo‘lishi mumkin.', true);
+  };
+  return true;
+}
+
+// Ulanish manzillari yig‘ilguncha kutadi (ko‘pi bilan 3 soniya)
+async function localSdp(pc, description) {
+  await pc.setLocalDescription(description);
+  await new Promise((done) => {
+    if (pc.iceGatheringState === 'complete') return done();
+    pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') done(); });
+    setTimeout(done, 3000);
+  });
+  return pc.localDescription.toJSON();
+}
+
+async function startCall(video) {
+  if (call || !peerName) return;
+  const current = call = { id: crypto.randomUUID(), peer: peerName, video };
+  current.timer = setTimeout(() => endCall('Javob yo‘q.', true), 40000);
+  showCall(current.peer + ' ga qo‘ng‘iroq qilinmoqda…', video, false);
+  try {
+    if (!(await prepare(current))) return;
+    const has = current.pc.getSenders().map((x) => x.track?.kind);
+    for (const kind of video ? ['audio', 'video'] : ['audio']) {
+      if (!has.includes(kind)) current.pc.addTransceiver(kind, { direction: 'recvonly' });
+    }
+    const sdp = await localSdp(current.pc, await current.pc.createOffer());
+    if (call === current) await signal(current.peer, { kind: 'offer', id: current.id, video, sdp });
+  } catch (e) { if (call === current) endCall(mediaError(e), true); }
+}
+
+async function answerCall() {
+  const current = call;
+  answerBtn.hidden = true;
+  ring(false);
+  if (!current || !(await prepare(current))) return;
+  await current.pc.setRemoteDescription(current.offer);
+  const sdp = await localSdp(current.pc, await current.pc.createAnswer());
+  if (call === current) await signal(current.peer, { kind: 'answer', id: current.id, sdp });
+}
+
+async function handleCall(m) {
+  const pub = users.find((u) => u.name === m.from)?.pub;
+  if (!pub) return;
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(m.iv), additionalData: enc.encode('call:' + m.from + '>' + myName) },
+    await sharedKey(pub), fromB64(m.data));
+  const d = JSON.parse(dec.decode(plain));
+  if (d.kind === 'offer') {
+    if (call) return signal(m.from, { kind: 'end', id: d.id });
+    call = { id: d.id, peer: m.from, video: !!d.video, offer: d.sdp };
+    call.timer = setTimeout(() => endCall('O‘tkazib yuborilgan qo‘ng‘iroq: ' + m.from, true), 40000);
+    showCall((d.video ? '📹 ' : '📞 ') + m.from + ' qo‘ng‘iroq qilyapti', !!d.video, true);
+  } else if (call?.id === d.id && call.peer === m.from) {
+    if (d.kind === 'answer' && call.pc) await call.pc.setRemoteDescription(d.sdp);
+    else if (d.kind === 'end') endCall('Qo‘ng‘iroq tugadi.');
+  }
+}
+
+const callBar = document.createElement('span');
+callBar.id = 'callBar';
+callBar.hidden = true;
+callBar.append(' ', makeButton('📞 Qo‘ng‘iroq', () => startCall(false)), ' ', makeButton('📹 Video', () => startCall(true)));
+document.querySelector('header').append(callBar);

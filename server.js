@@ -38,6 +38,16 @@ try {
     for (const [name, u] of Object.entries(JSON.parse(fs.readFileSync(OLD, 'utf8')))) addUser(name, u.salt, u.hash);
   }
 } catch (e) { console.log('users.json ko‘chirilmadi:', e.message); }
+// TURN: ikki qurilma to‘g‘ridan-to‘g‘ri ulana olmasa, ovoz va video shu vositachi orqali o‘tadi
+let ICE = [{ urls: 'stun:stun.l.google.com:19302' }];
+try {
+  const { username, credential } = JSON.parse(fs.readFileSync(path.join(__dirname, 'turn.json'), 'utf8'));
+  if (!username || !credential) throw new Error('username yoki credential yo‘q');
+  ICE.push({ urls: ['turn:standard.relay.metered.ca:80', 'turn:standard.relay.metered.ca:443', 'turns:standard.relay.metered.ca:443?transport=tcp'], username, credential });
+  console.log('TURN sozlandi.');
+} catch (e) {
+  console.log(e.code === 'ENOENT' ? 'TURN yo‘q (turn.json topilmadi).' : 'turn.json xato: ' + e.message);
+}
 const hashOf = (password, salt) => crypto.scryptSync(password, salt, 32);
 const fails = new Map(); // xato urinishlar soni
 function blocked(key) {
@@ -118,7 +128,7 @@ wss.on('connection', (ws) => {
         if (online.has(result.name)) return send(ws, { type: 'error', text: 'Bu hisob allaqachon ulangan.' });
         ws.name = result.name;
         online.set(ws.name, ws);
-        return send(ws, { type: 'ok' });
+        return send(ws, { type: 'ok', ice: ICE });
       }
       if (m.type === 'pubkey' && isText(m.key, 120)) {
         db.prepare('UPDATE users SET pub = ? WHERE name = ?').run(m.key, ws.name);
@@ -169,6 +179,10 @@ wss.on('connection', (ws) => {
         const salt = crypto.randomBytes(16).toString('hex');
         db.prepare('UPDATE users SET salt = ?, hash = ? WHERE name = ?').run(salt, hashOf(next, salt).toString('hex'), ws.name);
         notice('Parol almashtirildi.');
+      } else if (m.type === 'call' && isText(m.to, 20) && isText(m.iv, 24) && isText(m.data, 100000)) {
+        // Qo‘ng‘iroq sozlamasi shifrlangan holda faqat uzatiladi, saqlanmaydi
+        const other = online.get(m.to);
+        if (other && m.to !== ws.name) send(other, { type: 'call', from: ws.name, iv: m.iv, data: m.data });
       } else if (m.type === 'ack') {
         // Qabul qiluvchi ochib bo‘lgach, xabar serverdan o‘chadi
         db.prepare('DELETE FROM messages WHERE id = ? AND recipient = ?').run(Number(m.id), ws.name);

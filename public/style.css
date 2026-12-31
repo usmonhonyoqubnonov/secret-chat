@@ -74,3 +74,6 @@ dialog.panel label input { flex: none; }
 .sender { display: block; padding: 0; background: none; border-radius: 0; color: var(--mine); font-weight: 600; }
 :root[data-theme="dark"] .sender { color: #6fd3d6; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .sender { color: #6fd3d6; } }
+dialog.call video { width: 100%; max-height: 55vh; border-radius: 10px; background: #000; }
+dialog.call video.mini { width: 40%; }
+dialog.call video[hidden], dialog.call button[hidden], #callBar[hidden] { display: none; }
